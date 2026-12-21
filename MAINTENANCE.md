@@ -85,5 +85,5 @@ node scripts/check-wow-route.mjs
 
 ## 4. 監視とコスト上限
 
-- **定期レポート**: Discord Webhook 宛てに 1 日 1 回（JST 00:30 / UTC 15:30、週末Raid終了直後）に接続状況・転送量サマリーが自動投稿されます。
+- **定期レポート & 異常検知**: Discord Webhook 宛てに、週 1 回（月曜 JST 00:30 / 日曜 UTC 15:30）の 1 行要約レポートと、5 分ごとの異常監視アラート（バックボーン断・高負荷、6 時間クールダウン + 復旧通知）を送信します。
 - **利用上限 (Spend limit)**: 急にアクセス不能（Access Denied 等）になった場合は、[AWS Settings](https://settings.aws.com/) > **Billing** で利用上限ステータスを確認してください。

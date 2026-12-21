@@ -214,15 +214,101 @@ if [ -z "$DISK" ]; then DISK="0"; fi
 
 echo "$NOW $LOAD $CPU $MEM $DISK" >> "$LOG_FILE"
 
-# 48時間以上前の古いログを自動削除
-CUTOFF=$(( NOW - 172800 ))
+# 48時間 → 7日間保持 (週次サマリーのピーク集計用)
+CUTOFF=$(( NOW - 604800 ))
 awk -v cutoff="$CUTOFF" '$1 >= cutoff' "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE"
 COLLECTOR_EOF
 
     chmod +x /usr/local/bin/vpn-metric-collector.sh
     /usr/local/bin/vpn-metric-collector.sh || true
 
-    # 3. 定期レポートスクリプトの作成 (/usr/local/bin/vpn-reporter.sh)
+    # 3. 異常時即時アラート監視スクリプトの作成 (/usr/local/bin/vpn-alert-check.sh)
+    cat <<'ALERT_EOF' > /usr/local/bin/vpn-alert-check.sh
+#!/bin/bash
+WEBHOOK_URL="$1"
+GATEWAY_NAME="$2"
+BACKBONE_PUBKEY="$3"
+
+if [ -z "$WEBHOOK_URL" ]; then exit 0; fi
+
+SHORT_NAME="VPN"
+case "$GATEWAY_NAME" in
+    *Tokyo*) SHORT_NAME="Tokyo" ;;
+    *Oregon*) SHORT_NAME="Oregon" ;;
+esac
+
+NOW=$(date +%s)
+COOLDOWN=21600 # 同一アラートの再送間隔: 6時間
+STATE_FILE="/var/run/vpn-alert-state"
+touch "$STATE_FILE"
+
+send_discord() {
+    local msg="$1"
+    local payload
+    payload=$(jq -n --arg content "$msg" '{content: $content}')
+    curl -s -H "Content-Type: application/json" -X POST -d "$payload" "$WEBHOOK_URL" >/dev/null || true
+}
+
+check_condition() {
+    local key="$1"
+    local is_bad="$2"
+    local alert_msg="$3"
+    local recover_msg="$4"
+
+    local prev_ts
+    prev_ts=$(awk -F'=' -v k="$key" '$1==k {print $2}' "$STATE_FILE" | tail -n 1)
+
+    if [ "$is_bad" = "1" ]; then
+        if [ -z "$prev_ts" ] || [ $(( NOW - prev_ts )) -ge "$COOLDOWN" ]; then
+            send_discord "$alert_msg"
+            grep -v "^$key=" "$STATE_FILE" > "$STATE_FILE.tmp" 2>/dev/null || true
+            echo "$key=$NOW" >> "$STATE_FILE.tmp"
+            mv "$STATE_FILE.tmp" "$STATE_FILE"
+        fi
+    else
+        if [ -n "$prev_ts" ]; then
+            send_discord "$recover_msg"
+            grep -v "^$key=" "$STATE_FILE" > "$STATE_FILE.tmp" 2>/dev/null || true
+            mv "$STATE_FILE.tmp" "$STATE_FILE"
+        fi
+    fi
+}
+
+# A. WireGuard バックボーン死活チェック (ハンドシェイク 300秒超)
+if [ -n "$BACKBONE_PUBKEY" ]; then
+    HS_TS=$(wg show wg0 dump 2>/dev/null | awk -v pk="$BACKBONE_PUBKEY" '$1==pk {print $5}')
+    BB_BAD=0
+    BB_DETAIL=""
+    if [ -z "$HS_TS" ] || [ "$HS_TS" -eq 0 ]; then
+        BB_BAD=1
+        BB_DETAIL="未接続"
+    else
+        DIFF=$(( NOW - HS_TS ))
+        if [ "$DIFF" -gt 300 ]; then
+            BB_BAD=1
+            BB_DETAIL="最終接続 $${DIFF}秒前"
+        fi
+    fi
+    check_condition "bb_down" "$BB_BAD" \
+        "🔴 [$SHORT_NAME] バックボーン断検知 ($BB_DETAIL)" \
+        "🟢 [$SHORT_NAME] バックボーン復旧"
+fi
+
+# B. システムリソース高負荷チェック (CPU / MEM / Disk >= 80%)
+if [ -f /var/log/vpn-metrics.log ]; then
+    LAST_LINE=$(tail -n 1 /var/log/vpn-metrics.log)
+    if [ -n "$LAST_LINE" ]; then
+        read -r _ _ CPU MEM DISK <<< "$LAST_LINE"
+        RES_BAD=$(awk -v c="$CPU" -v m="$MEM" -v d="$DISK" 'BEGIN {if (c>=80 || m>=80 || d>=80) print 1; else print 0}')
+        check_condition "res_high" "$RES_BAD" \
+            "🟠 [$SHORT_NAME] 高負荷検知 | CPU $${CPU}% / MEM $${MEM}% / Disk $${DISK}%" \
+            "🟢 [$SHORT_NAME] リソース正常化 | CPU $${CPU}% / MEM $${MEM}% / Disk $${DISK}%"
+    fi
+fi
+ALERT_EOF
+    chmod +x /usr/local/bin/vpn-alert-check.sh
+
+    # 4. 週次 1行要約レポートスクリプトの作成 (/usr/local/bin/vpn-reporter.sh)
     cat <<'REPORTER_EOF' > /usr/local/bin/vpn-reporter.sh
 #!/bin/bash
 WEBHOOK_URL="$1"
@@ -234,84 +320,72 @@ BACKBONE_PUBKEY="$6"
 
 if [ -z "$WEBHOOK_URL" ]; then exit 0; fi
 
-WG_STATUS=$(sudo wg show wg0 dump 2>/dev/null || true)
+WG_STATUS=$(wg show wg0 dump 2>/dev/null || true)
 if [ -z "$WG_STATUS" ]; then exit 0; fi
 
+SHORT_NAME="VPN"
+case "$GATEWAY_NAME" in
+    *Tokyo*) SHORT_NAME="Tokyo" ;;
+    *Oregon*) SHORT_NAME="Oregon" ;;
+esac
+
 CURRENT_EPOCH=$(date +%s)
-SINCE_24H=$(( CURRENT_EPOCH - 86400 ))
+SINCE_7D=$(( CURRENT_EPOCH - 604800 ))
 
-# 初回収集がまだの場合は即時実行
-if [ ! -f /var/log/vpn-metrics.log ]; then
-    /usr/local/bin/vpn-metric-collector.sh 2>/dev/null || true
-fi
-
-# 1. システムメトリクス集計 (直近24h ピーク & 平均)
-METRICS_SUMMARY=$(awk -v since="$SINCE_24H" '
-    $1 >= since {
-        count++
-        load_sum += $2; if (count == 1 || $2 > load_max) load_max = $2
-        cpu_sum  += $3; if (count == 1 || $3 > cpu_max)  cpu_max  = $3
-        mem_sum  += $4; if (count == 1 || $4 > mem_max)  mem_max  = $4
-        cur_disk = $5;  if (count == 1 || $5 > disk_max) disk_max = $5
-    }
-    END {
-        if (count > 0) {
-            printf "• **Load (1m)**: 平均 %.2f / ピーク %.2f\n• **CPU使用率**: 平均 %.1f%% / ピーク %.1f%%\n• **メモリ使用率**: 平均 %.1f%% / ピーク %.1f%%\n• **ストレージ**: 現在 %d%% (ピーク %d%%)",
-                load_sum/count, load_max,
-                cpu_sum/count, cpu_max,
-                mem_sum/count, mem_max,
-                cur_disk, disk_max
-        } else {
-            printf "• メトリクス収集中 (データ蓄積中...)"
+# 1. 直近7日間のピークメトリクス
+PEAK_STR="Peak N/A"
+if [ -f /var/log/vpn-metrics.log ]; then
+    PEAK_STR=$(awk -v since="$SINCE_7D" '
+        $1 >= since {
+            count++
+            if (count == 1 || $3 > cpu_max) cpu_max = $3
+            if (count == 1 || $4 > mem_max) mem_max = $4
+            if (count == 1 || $5 > disk_max) disk_max = $5
         }
-    }
-' /var/log/vpn-metrics.log 2>/dev/null)
-
-if [ -z "$METRICS_SUMMARY" ]; then
-    METRICS_SUMMARY="• メトリクス取得不可"
+        END {
+            if (count > 0) {
+                printf "Peak CPU %.0f%% / MEM %.0f%% / Disk %d%%", cpu_max, mem_max, disk_max
+            } else {
+                printf "Peak N/A"
+            }
+        }
+    ' /var/log/vpn-metrics.log 2>/dev/null)
 fi
 
-# 2. WireGuard ピア通信状況の集計
-# バックボーンピアは詳細表示、一般ユーザーは24h接続人数の集計として集約
-BACKBONE_LINE=""
+# 2. WireGuard ピア集計
+BB_STR=""
+BB_OK=1
 TOTAL_USERS=0
-ACTIVE_USERS_24H=0
+ACTIVE_USERS_7D=0
 ONLINE_USERS=0
 
 while IFS=$'\t' read -r pubkey psk endpoint allowed_ips latest_handshake transfer_rx transfer_tx keepalive; do
     if [ -z "$pubkey" ]; then continue; fi
     RX_MB=$(( transfer_rx / 1024 / 1024 ))
     TX_MB=$(( transfer_tx / 1024 / 1024 ))
-    
+
     if [ -n "$BACKBONE_PUBKEY" ] && [ "$pubkey" = "$BACKBONE_PUBKEY" ]; then
         if [ "$latest_handshake" -gt 0 ]; then
             DIFF=$(( CURRENT_EPOCH - latest_handshake ))
+            if [ "$DIFF" -gt 300 ]; then BB_OK=0; fi
             if [ "$DIFF" -lt 60 ]; then
-                HS_STR="$${DIFF}秒前 (オンライン)"
+                HS_STR="$${DIFF}s"
             elif [ "$DIFF" -lt 3600 ]; then
-                HS_STR="$(( DIFF / 60 ))分前"
-            elif [ "$DIFF" -lt 86400 ]; then
-                HS_STR="$(( DIFF / 3600 ))時間前"
+                HS_STR="$(( DIFF / 60 ))m"
             else
-                HS_STR="$(( DIFF / 86400 ))日前"
+                HS_STR="$(( DIFF / 3600 ))h"
             fi
         else
+            BB_OK=0
             HS_STR="未接続"
         fi
-        SHORT_KEY="$${pubkey:0:6}...$${pubkey: -4}"
-        FIRST_IP=$(echo "$allowed_ips" | awk -F',' '{print $1}')
-        if echo "$allowed_ips" | grep -q ","; then
-            DISPLAY_IPS="$FIRST_IP (+ WoW中継帯域)"
-        else
-            DISPLAY_IPS="$allowed_ips"
-        fi
-        BACKBONE_LINE="• 🌐 [バックボーン: $BACKBONE_NAME]"$'\n'"  \`$DISPLAY_IPS\` ($SHORT_KEY) | 受信: $${RX_MB}MB / 送信: $${TX_MB}MB | 最終接続: $HS_STR"
+        BB_STR="BB: Rx $${RX_MB}MB / Tx $${TX_MB}MB (HS $HS_STR)"
     else
         TOTAL_USERS=$(( TOTAL_USERS + 1 ))
         if [ "$latest_handshake" -gt 0 ]; then
             DIFF=$(( CURRENT_EPOCH - latest_handshake ))
-            if [ "$DIFF" -le 86400 ]; then
-                ACTIVE_USERS_24H=$(( ACTIVE_USERS_24H + 1 ))
+            if [ "$DIFF" -le 604800 ]; then
+                ACTIVE_USERS_7D=$(( ACTIVE_USERS_7D + 1 ))
             fi
             if [ "$DIFF" -lt 180 ]; then
                 ONLINE_USERS=$(( ONLINE_USERS + 1 ))
@@ -320,51 +394,26 @@ while IFS=$'\t' read -r pubkey psk endpoint allowed_ips latest_handshake transfe
     fi
 done < <(echo "$WG_STATUS" | tail -n +2)
 
-REPORT_LINES=""
-if [ -n "$BACKBONE_LINE" ]; then
-    REPORT_LINES+="$BACKBONE_LINE"$'\n'
-fi
+ICON="🟢"
+if [ "$BB_OK" -eq 0 ]; then ICON="🔴"; fi
 
-if [ "$TOTAL_USERS" -gt 0 ]; then
-    REPORT_LINES+="• 👤 ユーザー接続: 直近24h **$${ACTIVE_USERS_24H} 名** (登録 $${TOTAL_USERS} 名 / 現在オンライン $${ONLINE_USERS} 名)"$'\n'
-fi
-
-if [ -z "$REPORT_LINES" ]; then
-    REPORT_LINES="現在登録されているPeerはありません。"$'\n'
-fi
-
-# 3. 構成情報フィールドの作成
+MSG="$ICON [$SHORT_NAME]"
 if [ "$GATEWAY_ROLE" = "entry" ]; then
-    CONFIG_INFO="登録ユーザー数: $USER_COUNT 名 | バックボーン: $BACKBONE_NAME"
-else
-    CONFIG_INFO="バックボーン: $BACKBONE_NAME"
+    MSG="$MSG 7d: $${ACTIVE_USERS_7D}名 / Online: $${ONLINE_USERS} (登録$${TOTAL_USERS}名)"
 fi
+if [ -n "$BB_STR" ]; then
+    MSG="$MSG | $BB_STR"
+fi
+MSG="$MSG | $PEAK_STR"
 
-# 4. Discord Embed ペイロード構築 & 送信 (Embedで枠線・改行・カラーを完全保護)
-JSON_PAYLOAD=$(jq -n \
-    --arg name "$GATEWAY_NAME" \
-    --arg config "$CONFIG_INFO" \
-    --arg metrics "$METRICS_SUMMARY" \
-    --arg peers "$REPORT_LINES" \
-    '{
-        embeds: [{
-            title: ("📊 " + $name + " 定期レポート"),
-            color: 3066993,
-            fields: [
-                { name: "構成情報", value: $config, inline: false },
-                { name: "🖥️ システムメトリクス (直近24h)", value: $metrics, inline: false },
-                { name: "🔗 WireGuard ピア通信状況", value: $peers, inline: false }
-            ],
-            footer: { text: "WoW Private VPN • SSH完全遮断 (Immutable)" },
-            timestamp: (now | todate)
-        }]
-    }')
-
-curl -s -H "Content-Type: application/json" -X POST -d "$JSON_PAYLOAD" "$WEBHOOK_URL" || true
+JSON_PAYLOAD=$(jq -n --arg content "$MSG" '{content: $content}')
+curl -s -H "Content-Type: application/json" -X POST -d "$JSON_PAYLOAD" "$WEBHOOK_URL" >/dev/null || true
 REPORTER_EOF
 
     chmod +x /usr/local/bin/vpn-reporter.sh
 
-    # 4. crontab 登録 (5分ごとのメトリクス収集 + 1日1回 JST 00:30 / UTC 15:30 の定期レポート送信)
-    (crontab -l 2>/dev/null || true; echo "*/5 * * * * /usr/local/bin/vpn-metric-collector.sh"; echo "30 15 * * * /usr/local/bin/vpn-reporter.sh '$WEBHOOK_URL' '$GATEWAY_NAME' '$GATEWAY_ROLE' '$USER_COUNT' '$BACKBONE_NAME' '$BACKBONE_PUBKEY'") | crontab -
+    # 5. crontab 登録
+    #    - 5分ごと: メトリクス収集 (7日保持) & 異常時即時アラート
+    #    - 週1回 (日曜 15:30 UTC / 月曜 00:30 JST): 1行要約レポート
+    (crontab -l 2>/dev/null || true; echo "*/5 * * * * /usr/local/bin/vpn-metric-collector.sh"; echo "*/5 * * * * /usr/local/bin/vpn-alert-check.sh '$WEBHOOK_URL' '$GATEWAY_NAME' '$BACKBONE_PUBKEY'"; echo "30 15 * * 0 /usr/local/bin/vpn-reporter.sh '$WEBHOOK_URL' '$GATEWAY_NAME' '$GATEWAY_ROLE' '$USER_COUNT' '$BACKBONE_NAME' '$BACKBONE_PUBKEY'") | crontab -
 fi
