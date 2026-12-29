@@ -294,15 +294,33 @@ if [ -n "$BACKBONE_PUBKEY" ]; then
         "🟢 [$SHORT_NAME] バックボーン復旧"
 fi
 
-# B. システムリソース高負荷チェック (CPU / MEM / Disk >= 80%)
+# B. システムリソース高負荷チェック (CPU / MEM / Disk >= 80% が 2回連続=約10分継続で通知)
+RES_CONFIRM=2
 if [ -f /var/log/vpn-metrics.log ]; then
     LAST_LINE=$(tail -n 1 /var/log/vpn-metrics.log)
     if [ -n "$LAST_LINE" ]; then
         read -r _ _ CPU MEM DISK <<< "$LAST_LINE"
         RES_BAD=$(awk -v c="$CPU" -v m="$MEM" -v d="$DISK" 'BEGIN {if (c>=80 || m>=80 || d>=80) print 1; else print 0}')
-        check_condition "res_high" "$RES_BAD" \
-            "🟠 [$SHORT_NAME] 高負荷検知 | CPU $${CPU}% / MEM $${MEM}% / Disk $${DISK}%" \
-            "🟢 [$SHORT_NAME] リソース正常化 | CPU $${CPU}% / MEM $${MEM}% / Disk $${DISK}%"
+        RES_COUNT=$(awk -F'=' '$1=="res_high_count" {print $2}' "$STATE_FILE" | tail -n 1)
+        if [ -z "$RES_COUNT" ]; then RES_COUNT=0; fi
+
+        if [ "$RES_BAD" = "1" ]; then
+            RES_COUNT=$(( RES_COUNT + 1 ))
+            grep -v "^res_high_count=" "$STATE_FILE" > "$STATE_FILE.tmp" 2>/dev/null || true
+            echo "res_high_count=$RES_COUNT" >> "$STATE_FILE.tmp"
+            mv "$STATE_FILE.tmp" "$STATE_FILE"
+
+            if [ "$RES_COUNT" -ge "$RES_CONFIRM" ]; then
+                check_condition "res_high" "1" \
+                    "🟠 [$SHORT_NAME] 高負荷継続検知 ($${RES_COUNT}回連続) | CPU $${CPU}% / MEM $${MEM}% / Disk $${DISK}%" \
+                    "🟢 [$SHORT_NAME] リソース正常化 | CPU $${CPU}% / MEM $${MEM}% / Disk $${DISK}%"
+            fi
+        else
+            grep -v "^res_high_count=" "$STATE_FILE" > "$STATE_FILE.tmp" 2>/dev/null || true
+            mv "$STATE_FILE.tmp" "$STATE_FILE"
+            check_condition "res_high" "0" "" \
+                "🟢 [$SHORT_NAME] リソース正常化 | CPU $${CPU}% / MEM $${MEM}% / Disk $${DISK}%"
+        fi
     fi
 fi
 ALERT_EOF
